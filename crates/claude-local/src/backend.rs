@@ -35,7 +35,6 @@ use full_mode::desktop::{
 };
 #[cfg(windows)]
 use full_mode::desktop::{ca_trusted_machine, trust_ca_machine};
-#[cfg(not(target_os = "linux"))]
 #[cfg(test)]
 use full_mode::{
     CONFIG_LIBRARY_BACKUP, EGRESS_CONFIG_ID, SWITCH_STATE_FILE, apply_code_dir,
