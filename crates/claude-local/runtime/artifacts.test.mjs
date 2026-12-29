@@ -161,6 +161,23 @@ test("artifact CRUD, path traversal blocking in publishVersion, and /api/frame/*
   assert.equal(missing.status, 404);
 });
 
+test("publishVersion enforces version and request-body limits before committing state", async () => {
+  const root = makeTempDir();
+  const svc = createArtifactService({ artifactRoot: path.join(root, "artifacts") });
+  const { id } = svc.artifacts.createArtifact("docs", "Quota test");
+
+  for (let i = 0; i < 255; i += 1) svc.artifacts.publishVersion(id, []);
+  assert.throws(() => svc.artifacts.publishVersion(id, []), /version limit/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "artifacts", id, "artifact.json"), "utf8")).versions.length, 256);
+
+  const { res, done } = mockRes();
+  const request = mockReq("POST", "/api/frame/telemetry", { body: Buffer.alloc(32 * 1024 * 1024 + 1) });
+  assert.equal(svc.handleFrameApi("POST", new URL("https://claude.ai/api/frame/telemetry"), request, res), true);
+  const result = await done;
+  assert.equal(result.status, 413);
+  assert.match(result.text, /request body too large/);
+});
+
 test("createFrameAssets loads runtime, manifest fallback, type app, and shell directly from app.asar", async () => {
   const root = makeTempDir();
   const resourcesDir = path.join(root, "resources");

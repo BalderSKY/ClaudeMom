@@ -69,6 +69,10 @@ const TYPE_ALIASES = new Map([
 ]);
 const DEFAULT_TYPE = "design";
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
+const MAX_ARTIFACT_VERSIONS = 256;
+const MAX_ARTIFACT_METADATA_BYTES = 8 * 1024 * 1024;
+const MAX_ARTIFACT_BLOB_BYTES = 256 * 1024 * 1024;
+const MAX_ARTIFACT_FILES_PER_VERSION = 5_000;
 const TYPE_DEFAULTS_FILE = "_type_defaults.json";
 const NO_USER_DEFAULT_NOTE = "This user has chosen to have no default for this type.";
 
@@ -393,6 +397,21 @@ export function createArtifactService({
     return path.join(dirOf(id), "blobs", hash);
   }
 
+  function blobBytes(id) {
+    const directory = path.join(dirOf(id), "blobs");
+    let total = 0;
+    try {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const stat = fs.statSync(path.join(directory, entry.name));
+        total += stat.size;
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    return total;
+  }
+
   function readBlob(id, entry) {
     try {
       return fs.readFileSync(blobPath(id, entry[1]));
@@ -542,13 +561,13 @@ export function createArtifactService({
     const dir = dirOf(id);
     if (!fs.existsSync(dir)) throw new Error(`artifact not found: ${id}`);
     const meta = metaOf(id);
-    if (title) {
-      meta.title = String(title);
-      writeJson(path.join(dir, "desktop.json"), meta);
+    const { doc, versions } = versionsOf(id);
+    if (versions.length >= MAX_ARTIFACT_VERSIONS) {
+      throw new Error(`artifact has reached the ${MAX_ARTIFACT_VERSIONS}-version limit`);
     }
-    fs.mkdirSync(path.join(dir, "blobs"), { recursive: true });
     const existingNames = names();
     const entries = [];
+    const pendingBlobs = new Map();
     for (const file of files) {
       if (!file || typeof file !== "object") continue;
       const fromRef = file.from_slug || file.artifact || "";
@@ -561,7 +580,7 @@ export function createArtifactService({
         const copied = readFileOf(srcId, cleanFrom);
         if (!copied) continue;
         const hash = sha256(copied);
-        fs.writeFileSync(blobPath(id, hash), copied);
+        if (!pendingBlobs.has(hash) && !fs.existsSync(blobPath(id, hash))) pendingBlobs.set(hash, copied);
         entries.push([destPath, hash, file.content_type || file.contentType || mimeOf(destPath)]);
         continue;
       }
@@ -570,18 +589,33 @@ export function createArtifactService({
       const raw = String(file.content ?? file.text ?? "");
       const buffer = file.encoding === "base64" ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
       const hash = sha256(buffer);
-      fs.writeFileSync(blobPath(id, hash), buffer);
+      if (!pendingBlobs.has(hash) && !fs.existsSync(blobPath(id, hash))) pendingBlobs.set(hash, buffer);
       entries.push([filePath, hash, file.content_type || file.contentType || mimeOf(filePath)]);
     }
-    const { doc, versions } = versionsOf(id);
-    const removed = new Set(remove.map(String));
+    if (entries.length > MAX_ARTIFACT_FILES_PER_VERSION) {
+      throw new Error(`artifact version has reached the ${MAX_ARTIFACT_FILES_PER_VERSION}-file limit`);
+    }
+    const addedBlobBytes = [...pendingBlobs.values()].reduce((sum, buffer) => sum + buffer.length, 0);
+    if (blobBytes(id) + addedBlobBytes > MAX_ARTIFACT_BLOB_BYTES) {
+      throw new Error(`artifact has reached the ${MAX_ARTIFACT_BLOB_BYTES}-byte blob limit`);
+    }
+    const removed = new Set(Array.isArray(remove) ? remove.map(String) : []);
     const previousFiles = (versions[versions.length - 1]?.files || []).filter((entry) => !removed.has(String(entry[0])));
     const merged = new Map(previousFiles.map((entry) => [entry[0], entry]));
     for (const entry of entries) merged.set(entry[0], entry);
     const ver = `v${versions.length + 1}`;
-    versions.push({ ver, createdAt: new Date().toISOString(), entry: "publish", files: [...merged.values()] });
-    doc.versions = versions;
-    writeJson(path.join(dir, "artifact.json"), doc);
+    const nextVersion = { ver, createdAt: new Date().toISOString(), entry: "publish", files: [...merged.values()] };
+    const nextDoc = { ...doc, versions: [...versions, nextVersion] };
+    if (Buffer.byteLength(JSON.stringify(nextDoc), "utf8") > MAX_ARTIFACT_METADATA_BYTES) {
+      throw new Error(`artifact has reached the ${MAX_ARTIFACT_METADATA_BYTES}-byte metadata limit`);
+    }
+    fs.mkdirSync(path.join(dir, "blobs"), { recursive: true });
+    for (const [hash, buffer] of pendingBlobs) fs.writeFileSync(blobPath(id, hash), buffer);
+    if (title) {
+      meta.title = String(title);
+      writeJson(path.join(dir, "desktop.json"), meta);
+    }
+    writeJson(path.join(dir, "artifact.json"), nextDoc);
     log(`artifact publish ${id} ${ver} files=${entries.length}`);
     return { id, ver, url: `${origin}/code/artifact/${id}`, files: entries.length };
   }
@@ -1083,7 +1117,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
   }
 
-  function readBody(req) {
+  function readBody(req, res) {
     return new Promise((resolve) => {
       const chunks = [];
       let size = 0;
@@ -1094,13 +1128,27 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         resolve(Buffer.concat(chunks).toString("utf8"));
       };
       req.on("data", (chunk) => {
-        if (size < MAX_BODY_BYTES) {
-          chunks.push(chunk);
-          size += chunk.length;
+        if (done) return;
+        size += chunk.length;
+        if (size > MAX_BODY_BYTES) {
+          done = true;
+          if (res && !res.headersSent) {
+            const body = JSON.stringify({ error: "request body too large" });
+            res.writeHead(413, {
+              "content-type": "application/json; charset=utf-8",
+              "content-length": Buffer.byteLength(body),
+              "cache-control": "no-store",
+              connection: "close",
+            });
+            res.end(body);
+          }
+          req.destroy?.();
+          return;
         }
+        chunks.push(chunk);
       });
-      req.on("end", finish);
-      req.on("error", finish);
+      req.on("end", () => { if (!done) finish(); });
+      req.on("error", () => { if (!done) finish(); });
     });
   }
 
@@ -1122,14 +1170,14 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (p === "/api/frame/telemetry" && method === "POST") {
-      readBody(req).then(() => {
+      readBody(req, res).then(() => {
         res.writeHead(204, { "cache-control": "no-store" });
         res.end();
       });
       return true;
     }
     if (p === "/api/frame/member-org" && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true }));
+      readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (method === "GET" && p === "/api/frame/types") {
@@ -1161,7 +1209,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if (method === "POST" && /^\/api\/frame\/types\/[^/]+\/create$/.test(p)) {
       const slug = decodeURIComponent(p.split("/")[4]);
-      readBody(req).then((raw) => {
+      readBody(req, res).then((raw) => {
         let title = "";
         try {
           const parsed = JSON.parse(raw);
@@ -1181,7 +1229,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         return true;
       }
       if (method === "PUT" || method === "POST") {
-        readBody(req).then((raw) => {
+        readBody(req, res).then((raw) => {
           let artifactSlug = "";
           try {
             const parsed = JSON.parse(raw);
@@ -1204,7 +1252,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         return true;
       }
       if (method === "PUT" || method === "POST") {
-        readBody(req).then((raw) => {
+        readBody(req, res).then((raw) => {
           let artifactSlug = null;
           try {
             const parsed = JSON.parse(raw);
@@ -1346,7 +1394,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     if (method === "POST" && retitle) {
       const id = resolveId(names(), retitle[1]);
       if (!id) return notFound(), true;
-      readBody(req).then((raw) => {
+      readBody(req, res).then((raw) => {
         let title = null;
         try { title = JSON.parse(raw)?.title; } catch {}
         if (typeof title === "string" && title) patchMeta(id, { title });
@@ -1392,15 +1440,15 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/people$/.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true }));
+      readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/compartment$/.test(p) || /^\/api\/frame\/share-key\/[^/]+\/rotate$/.test(p)) {
-      readBody(req).then(() => json(res, { share_key: crypto.randomUUID() }));
+      readBody(req, res).then(() => json(res, { share_key: crypto.randomUUID() }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/(listing|org)$/.test(p)) {
-      readBody(req).then(() => json(res, { ok: true }));
+      readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+$/.test(p)) {
@@ -1414,7 +1462,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           version: crypto.randomUUID(),
         });
       } else {
-        readBody(req).then(() => json(res, { ok: true, version: crypto.randomUUID() }));
+        readBody(req, res).then(() => json(res, { ok: true, version: crypto.randomUUID() }));
       }
       return true;
     }
@@ -1424,7 +1472,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if (/^\/api\/frame\/comments\/[^/]+\/(to-claude|reads|people)$/.test(p)) {
       if (method === "GET") json(res, { people: [] });
-      else readBody(req).then(() => json(res, { ok: true }));
+      else readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/activity\/[^/]+$/.test(p) && method === "GET") {
@@ -1454,20 +1502,20 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/user\/resolve\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true, accounts: {}, grants: {}, names: {}, viewer: LOCAL_ACCOUNT.uuid, guests: [] }));
+      readBody(req, res).then(() => json(res, { ok: true, accounts: {}, grants: {}, names: {}, viewer: LOCAL_ACCOUNT.uuid, guests: [] }));
       return true;
     }
     if (/^\/api\/frame\/user\/mint\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true, status: 200, ids: {}, grants: {} }));
+      readBody(req, res).then(() => json(res, { ok: true, status: 200, ids: {}, grants: {} }));
       return true;
     }
     if (p === "/api/frame/track" && method === "POST") {
-      readBody(req).then(() => json(res, {}));
+      readBody(req, res).then(() => json(res, {}));
       return true;
     }
     const lookup = p.match(/^\/api\/frame\/artifact\/(lookup|search)\/([0-9A-Za-z_-]{8,64})$/);
     if (lookup && method === "POST") {
-      readBody(req).then((raw) => {
+      readBody(req, res).then((raw) => {
         let body = {};
         try { body = JSON.parse(raw) || {}; } catch {}
         let rows = listArtifacts();
@@ -1484,7 +1532,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/consent\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ops: [{ kind: "comments", decision: "granted", seq: 1 }] }));
+      readBody(req, res).then(() => json(res, { ops: [{ kind: "comments", decision: "granted", seq: 1 }] }));
       return true;
     }
     const downloadByPrefix = p.match(/^\/api\/frame\/download\/([0-9A-Za-z_-]{8,64})$/);
@@ -1501,7 +1549,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     const retitleThumb = p.match(/^\/api\/frame\/retitle\/([0-9A-Za-z_-]{8,64})\/thumbnail$/);
     if (retitleThumb && (method === "POST" || method === "PUT")) {
-      readBody(req).then(() => json(res, { ok: true }));
+      readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/agent-space-labels\/[^/]+$/.test(p)) {
@@ -1510,14 +1558,14 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if (/^\/api\/frame\/(?:control|report|compartment-claim)\/[^/]+$/.test(p)) {
       if (method === "GET") json(res, { ok: true });
-      else readBody(req).then(() => json(res, { ok: true }));
+      else readBody(req, res).then(() => json(res, { ok: true }));
       return true;
     }
     const self = p.match(/^\/api\/frame\/self\/([0-9A-Za-z_-]{8,64})$/);
     if (self && method === "POST") {
       const id = resolveId(names(), self[1]);
       if (!id) return notFound(), true;
-      readBody(req).then((raw) => {
+      readBody(req, res).then((raw) => {
         try {
           const parsed = JSON.parse(raw.toString("utf8"));
           if (parsed && typeof parsed === "object") {
@@ -2051,7 +2099,7 @@ a.sec{background:transparent;color:inherit;border:1px solid rgba(128,128,128,.35
 
   /** JSON-RPC over HTTP（MCP streamable HTTP）。 */
   async function handleMcp(req, res) {
-    const raw = await readBody(req);
+    const raw = await readBody(req, res);
     let msg;
     try {
       msg = JSON.parse(raw);

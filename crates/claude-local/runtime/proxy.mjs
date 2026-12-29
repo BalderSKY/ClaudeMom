@@ -30,6 +30,7 @@ import { responsesRequest } from "./gateway.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
+const MAX_PROXY_BODY_BYTES = 32 * 1024 * 1024;
 if (runtime.managed) console.log(`[${new Date().toISOString()}] claude-local: Node ${process.version} ${process.platform}/${process.arch}, loading modules`);
 // Linux 3p 只开放健康检查、模型列表、推理和计数，并用独立客户端令牌鉴权。
 // 网关不加载页面、扩展或会话存储，也不需要本地 CA 或 CONNECT 代理。
@@ -842,6 +843,7 @@ const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
   : null;
 const remoteBridge = gatewayOnly ? null : createRemoteBridge({
   apiBaseUrl: "https://api.anthropic.com",
+  localToken: runtime.clientToken,
   ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
   getModels: () => ({
     defaultModel: runtime.model,
@@ -857,9 +859,14 @@ const remoteBridge = gatewayOnly ? null : createRemoteBridge({
 if (REMOTE_CONTROL_ENABLED) {
   const remotePort = Number(process.env.CLAUDE_LOCAL_REMOTE_PORT ?? 0);
   const remoteHost = process.env.CLAUDE_LOCAL_REMOTE_HOST || "127.0.0.1";
+  const remoteLan = !["127.0.0.1", "::1", "localhost"].includes(remoteHost);
   remoteBridge.startMobileServer({
     port: Number.isFinite(remotePort) && remotePort >= 0 ? remotePort : 0,
     host: remoteHost,
+    ...(remoteLan ? {
+      tlsCertPath: path.join(CA_DIR, "server.crt"),
+      tlsKeyPath: path.join(CA_DIR, "server.key"),
+    } : {}),
   }).catch((error) => console.error(`remote-bridge mobile server failed: ${error.message}`));
 }
 
@@ -2541,9 +2548,29 @@ function serveCachedStaticAsset(req, res, url) {
 
 function readBody(req, cb) {
   const chunks = [];
-  req.on("data", (c) => chunks.push(c));
-  req.on("end", () => cb(Buffer.concat(chunks)));
-  req.on("error", () => cb(Buffer.alloc(0)));
+  let size = 0;
+  let tooLarge = false;
+  let finished = false;
+  req.on("data", (c) => {
+    if (tooLarge) return;
+    size += c.length;
+    if (size > MAX_PROXY_BODY_BYTES) {
+      tooLarge = true;
+      req.destroy();
+      return;
+    }
+    chunks.push(c);
+  });
+  req.on("end", () => {
+    if (tooLarge || finished) return;
+    finished = true;
+    cb(Buffer.concat(chunks));
+  });
+  req.on("error", () => {
+    if (tooLarge || finished) return;
+    finished = true;
+    cb(Buffer.alloc(0));
+  });
 }
 
 // Chat 的 completion 请求体可能被客户端按 gzip/br/deflate 压缩；直接 JSON.parse 会得到 {}。
@@ -2551,9 +2578,9 @@ function decompressBody(req, raw) {
   const encoding = String(req.headers["content-encoding"] || "").toLowerCase().trim();
   if (!encoding) return { ok: true, bytes: raw };
   try {
-    if (encoding === "gzip" || encoding === "x-gzip") return { ok: true, bytes: zlib.gunzipSync(raw) };
-    if (encoding === "br") return { ok: true, bytes: zlib.brotliDecompressSync(raw) };
-    if (encoding === "deflate") return { ok: true, bytes: zlib.inflateSync(raw) };
+    if (encoding === "gzip" || encoding === "x-gzip") return { ok: true, bytes: zlib.gunzipSync(raw, { maxOutputLength: MAX_PROXY_BODY_BYTES }) };
+    if (encoding === "br") return { ok: true, bytes: zlib.brotliDecompressSync(raw, { maxOutputLength: MAX_PROXY_BODY_BYTES }) };
+    if (encoding === "deflate") return { ok: true, bytes: zlib.inflateSync(raw, { maxOutputLength: MAX_PROXY_BODY_BYTES }) };
   } catch {
     return { ok: false, bytes: raw };
   }
@@ -3552,6 +3579,9 @@ function handle(req, res, hostHeader) {
   } catch {
     return json(res, { error: "Invalid request URL" }, 400);
   }
+  if (runtime.managed && isManagedLocalPath(url.pathname) && !hasManagedToken(req)) {
+    return json(res, { error: "Local gateway authorization required" }, 403);
+  }
   noteClient();
   log(`${req.method} ${url.pathname}`);
 
@@ -4294,13 +4324,65 @@ function handleDictationUpgrade(req, clientSocket, head) {
 
 inner?.on("upgrade", handleDictationUpgrade);
 
+function hasManagedToken(req) {
+  const bearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
+    ? req.headers.authorization.slice(7).trim()
+    : "";
+  const supplied = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : bearer;
+  const actual = Buffer.from(supplied);
+  const expected = Buffer.from(runtime.clientToken);
+  return actual.length === expected.length && actual.length > 0 && crypto.timingSafeEqual(actual, expected);
+}
+
+function hasManagedProxyToken(req) {
+  const value = typeof req.headers["proxy-authorization"] === "string" ? req.headers["proxy-authorization"] : "";
+  if (!value.startsWith("Bearer ")) return false;
+  const actual = Buffer.from(value.slice(7).trim());
+  const expected = Buffer.from(runtime.clientToken);
+  return actual.length === expected.length && actual.length > 0 && crypto.timingSafeEqual(actual, expected);
+}
+
+function isManagedLocalPath(pathname) {
+  // 这两个接口本来就使用匿名外站检查，不承载本地账号或网关凭据。
+  if (pathname === "/api/web/url_hash_check/browser_extension" || pathname === "/api/web/domain_info/browser_extension") return false;
+  return pathname.startsWith("/api/") ||
+    pathname.startsWith("/v1/") ||
+    pathname.startsWith("/edge-api/") ||
+    pathname.startsWith("/claudeai-rpc/") ||
+    pathname.startsWith("/__claude_local/") ||
+    pathname.startsWith("/__codex_claude_local/");
+}
+
 function isBlockedHttpProxyHost(hostname) {
   // 末尾的点和 IPv4 映射的 IPv6（URL 会写成 ::ffff:7f00:1）指向同一台主机，一并识别。
   const bare = String(hostname || "").toLowerCase().replace(/^\[|\]$|\.+$/g, "");
-  return !bare ||
-    bare === "localhost" || bare.endsWith(".localhost") ||
-    bare === "0.0.0.0" || bare === "::" || bare === "::1" ||
-    /^127\./.test(bare) || /^::ffff:(?:7f[0-9a-f]{2}:|0:)/.test(bare) || MITM_HOSTS.test(bare);
+  return isBlockedPrivateProxyHost(bare) || MITM_HOSTS.test(bare);
+}
+
+function isBlockedPrivateProxyHost(hostname) {
+  const bare = String(hostname || "").toLowerCase().replace(/^\[|\]$|\.+$/g, "");
+  if (!bare || bare === "localhost" || bare.endsWith(".localhost")) return true;
+  if (net.isIP(bare) === 4) {
+    const octets = bare.split(".").map(Number);
+    const [a, b] = octets;
+    return a === 0 || a === 10 || a === 127 || a === 169 && b === 254 ||
+      a === 100 && b >= 64 && b <= 127 ||
+      a === 172 && b >= 16 && b <= 31 ||
+      a === 192 && (b === 0 || b === 168) ||
+      a === 198 && (b === 18 || b === 19) ||
+      a >= 224;
+  }
+  if (net.isIP(bare) === 6) {
+    const mapped = bare.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mapped) {
+      const high = Number.parseInt(mapped[1], 16);
+      const low = Number.parseInt(mapped[2], 16);
+      return isBlockedPrivateProxyHost(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`);
+    }
+    return bare === "::" || bare === "::1" || bare.startsWith("fc") || bare.startsWith("fd") || bare.startsWith("fe8") ||
+      bare.startsWith("fe9") || bare.startsWith("fea") || bare.startsWith("feb");
+  }
+  return false;
 }
 
 // 去掉只对一段连接有效的头，包括 Connection 里点名的。原样转发会让另一侧误判连接能否复用。
@@ -4460,7 +4542,12 @@ function passThrough(clientSocket, host, port, head) {
   // CONNECT 交过来的 socket 没人读，Claude 断开时这里收不到 FIN/RST。隧道建好前先读着：
   // 早到的数据暂存，建好后补发；Claude 在这期间关掉就立刻取消。
   const early = [];
-  const onEarlyData = (chunk) => early.push(chunk);
+  let earlyBytes = 0;
+  const onEarlyData = (chunk) => {
+    earlyBytes += chunk.length;
+    if (earlyBytes > MAX_PROXY_BODY_BYTES) return teardown();
+    early.push(chunk);
+  };
   const onEarlyEnd = () => teardown();
   clientSocket.on("data", onEarlyData);
   clientSocket.once("end", onEarlyEnd);
@@ -4518,6 +4605,9 @@ if (!gatewayOnly) outer.on("connect", (req, clientSocket, head) => {
     return clientSocket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   }
   const host = target[1] || target[2];
+  if (isBlockedPrivateProxyHost(host) && !(runtime.managed && hasManagedProxyToken(req))) {
+    return clientSocket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  }
   // 非 claude 域名：TCP 直通，不终止 TLS（保证 CDN / 其他服务不受影响）
   if (!MITM_HOSTS.test(host)) {
     log(`PASS-THROUGH CONNECT ${host}:${port}`);

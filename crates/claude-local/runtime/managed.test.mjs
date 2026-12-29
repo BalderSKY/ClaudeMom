@@ -65,7 +65,7 @@ async function request(instance, pathname, { host, body, type = "application/jso
   const raw = body === undefined ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
   const headers = {
     ...(raw ? { "content-type": type, "content-length": raw.length } : {}),
-    ...(!host && auth && pathname !== "/__codex_claude_local/health" ? { authorization: "Bearer test-local-gateway-token" } : {}),
+    ...(auth && pathname !== "/__codex_claude_local/health" ? { authorization: "Bearer test-local-gateway-token" } : {}),
     ...extraHeaders,
   };
   let agent;
@@ -764,7 +764,7 @@ async function tunnel(instance, target) {
   const socket = net.connect(instance.port, "127.0.0.1");
   socket.on("error", () => {});
   await once(socket, "connect");
-  socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n\r\n`);
+  socket.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\nProxy-Authorization: Bearer test-local-gateway-token\r\n\r\n`);
   const [first] = await once(socket, "data");
   assert.match(first.toString("latin1"), /^HTTP\/1\.1 200 /);
   return socket;
@@ -799,6 +799,20 @@ test("invalid CONNECT ports fail only that request and leave the managed proxy r
     const invalid = await request(instance, "/", { host: "claude.ai", extraHeaders: { host: "claude.ai:bad" } });
     assert.equal(invalid.status, 400);
     assert.equal((await request(instance, "/__codex_claude_local/health")).status, 200);
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("managed CONNECT inner gateway routes require the local gateway token", async () => {
+  const instance = await start();
+  try {
+    for (const pathname of ["/v1/models", "/api/bootstrap", "/edge-api/bootstrap", "/api/account_profile", "/api/projects"]) {
+      const unauthorized = await request(instance, pathname, { host: "claude.ai", auth: false });
+      assert.equal(unauthorized.status, 403, pathname);
+    }
+    const authorized = await request(instance, "/v1/models", { host: "claude.ai" });
+    assert.equal(authorized.status, 200);
   } finally {
     await stop(instance);
   }
